@@ -416,6 +416,10 @@ def _run_worker_turns(agent, frame, history):
             raw_reason = result.get('failure_reason')
             if isinstance(raw_reason, str) and raw_reason.strip():
                 failure_reason = raw_reason.strip()
+            if result.get('compression_deferred') and not failure_reason:
+                # t_57745014: name the soft stop on the booking so the dispatcher's
+                # transient requeue event says compression_deferred, not "quota wall".
+                failure_reason = 'compression_deferred'
             raw_resets = result.get('failure_resets_at')
             if isinstance(raw_resets, (int, float)) and not isinstance(raw_resets, bool):
                 failure_resets_at = float(raw_resets)
@@ -592,6 +596,81 @@ def _run_card_turn(agent, context, prompt, history, **author):
     return result
 
 
+# t_57745014 (diagnosis t_207b8c92, fix A): a compression-deferred turn is a soft,
+# retryable stop — the session's prepared compaction pass is shrinking the context
+# right now, and the retry promise already lives in the deferral copy. Ending the
+# turn made the dispatcher book a crash and retry on the same bloated session, so
+# the worker honours the contract in-run: bounded-wait for the pass, re-prompt.
+COMPRESSION_DEFERRAL_POLL_S = 2.0
+COMPRESSION_DEFERRAL_WAIT_BUDGET_S = 300.0
+COMPRESSION_DEFERRAL_MAX_REPROMPTS = 2
+
+
+def _compression_pass_running(agent) -> bool:
+    """True while this session's deferred prepared compaction pass is still running.
+    The deferral marker clears automatically once the pass completes or is cancelled,
+    so a False here means the session's compression has settled (or never armed)."""
+    try:
+        from agent.compaction.modes.prepared import is_deferred_prepared_active
+        return bool(is_deferred_prepared_active(agent))
+    except AttributeError:
+        # An agent without the deferral state (a bare/fake agent, a foreign engine):
+        # nothing deferred is provable, so treat the session as settled.
+        return False
+
+
+def _settle_compression(agent, deadline, *, poll_s, sleep_fn):
+    """Bounded-wait for the session's compression to settle: the prepared pass while
+    it runs, one poll interval for a transient pause (no pass at all — the deferral
+    copy says "retry in a moment"). True when settled; False when the budget ran out
+    with a pass still running."""
+    if not _compression_pass_running(agent):
+        sleep_fn(poll_s)
+        return True
+    while _compression_pass_running(agent):
+        if time.monotonic() >= deadline:
+            return False
+        sleep_fn(poll_s)
+    return True
+
+
+def _compression_deferral_nudge(attempt):
+    return (
+        "[System: the previous turn paused — this session's context compression was "
+        f"running (a soft, retryable stop, not a task failure; re-prompt {attempt}). "
+        "The transcript keeps everything the session already did.\n\n"
+        "Compression has settled. Continue the task from where it paused — do NOT "
+        "start over: reuse everything already read, written, or computed. End with "
+        "kanban_complete(...) or kanban_block(...) once the work is settled."
+    )
+
+
+def _retry_compression_deferrals(agent, context, result):
+    """Honour the compression-deferral contract in-run (t_57745014). Bounded-wait for
+    the session's prepared compaction pass and re-prompt while this frame's bound
+    claim is live. A pass that never settles inside the budget, or a claim that
+    closed, ends with the deferred result: booked as a transient requeue by the
+    exit policy (turn_exit), never as a crash."""
+    attempts = 0
+    deadline = time.monotonic() + COMPRESSION_DEFERRAL_WAIT_BUDGET_S
+    while (isinstance(result, dict) and result.get('compression_deferred')
+           and attempts < COMPRESSION_DEFERRAL_MAX_REPROMPTS):
+        if not _settle_compression(agent, deadline, poll_s=COMPRESSION_DEFERRAL_POLL_S,
+                                   sleep_fn=time.sleep):
+            break
+        if not _bound_claim_is_live(context):
+            break  # no proof, no retry — same discipline as turn recovery
+        attempts += 1
+        logging.getLogger(__name__).info(
+            '[kanban] compression deferral on %s — pass settled; re-prompting in-run '
+            '(attempt %d/%d)', context['task_id'], attempts, COMPRESSION_DEFERRAL_MAX_REPROMPTS)
+        prior = result.get('messages') if isinstance(result, dict) else None
+        result = _run_card_turn(agent, context, _compression_deferral_nudge(attempts),
+                                prior or _stored_conversation(agent),
+                                turn_author=KANBAN_TURN_AUTHOR)
+    return result
+
+
 def _run_task_turns(agent, frame, history, context):
     from agent.skill_commands import build_preloaded_skills_prompt
     skills, loaded, missing = build_preloaded_skills_prompt(context['skills'], task_id=agent.session_id)
@@ -599,6 +678,10 @@ def _run_task_turns(agent, frame, history, context):
         raise ValueError('kanban_skills_unavailable')
     prompt = '\n\n'.join(p for p in (skills, context['context'], frame['text']) if p)
     result = _run_card_turn(agent, context, prompt, history, turn_author=KANBAN_TURN_AUTHOR)
+    # t_57745014: honour the deferral contract before the recovery gate below — a
+    # deferred turn is soft (failed=False), so recovery never claims it, and ending
+    # the turn here is exactly what booked the crash loop (t_207b8c92).
+    result = _retry_compression_deferrals(agent, context, result)
 
     def recover(nudge):
         nonlocal result
