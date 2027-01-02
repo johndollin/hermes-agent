@@ -35,6 +35,15 @@ def turn_exit_code(
     if outcome == "complete":
         return 0
     if kanban_worker:
+        # A compression deferral is a soft, retryable pause: the session's prepared
+        # compaction pass is shrinking the context right now (t_207b8c92). Booking it
+        # as a crash made the dispatcher retry on the same bloated session until the
+        # failure budget ran out. The rate-limit sentinel is the dispatcher's existing
+        # "transient — requeue, never count a failure" booking; the worker record names
+        # compression_deferred as the failure_reason so the event stays honest.
+        if result.get("compression_deferred"):
+            from hermes_cli.kanban_db import KANBAN_RATE_LIMIT_EXIT_CODE
+            return KANBAN_RATE_LIMIT_EXIT_CODE
         reason = result.get("failure_reason")
         if reason in transient_reasons:
             from hermes_cli.kanban_db import KANBAN_RATE_LIMIT_EXIT_CODE
